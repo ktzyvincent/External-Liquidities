@@ -1,0 +1,182 @@
+//@version=6
+indicator("MTF External Liquidity [Strong/Weak BSL/SSL] + PDHL", overlay = true, max_lines_count = 500, max_labels_count = 500)
+
+grp1 = "Liquidity & Structure Settings"
+leftLen        = input.int(10, "Pivot Left Length", group = grp1)
+rightLen       = input.int(10, "Pivot Right Length", group = grp1)
+showStrongWeak = input.bool(true, "Classify Strong / Weak Structure", group = grp1, tooltip = "Labels highs/lows as 'Strong' if they caused a BOS, or 'Weak' if they failed to break structure.")
+maxLiq         = input.int(50, "Max Active Lines", group = grp1)
+
+grp2 = "Timeframes to Monitor"
+showTf0  = input.bool(false, "Current Chart TF", inline = "t0", group = grp2)
+tf0      = timeframe.period
+
+showTf1  = input.bool(true, "Show TF 1", inline = "t1", group = grp2)
+tf1      = input.timeframe("30", "", inline = "t1", group = grp2)
+
+showTf2  = input.bool(true, "Show TF 2", inline = "t2", group = grp2)
+tf2      = input.timeframe("60", "", inline = "t2", group = grp2)
+
+showTf3  = input.bool(true, "Show TF 3", inline = "t3", group = grp2)
+tf3      = input.timeframe("240", "", inline = "t3", group = grp2)
+
+showPDHL = input.bool(true, "Show PDH / PDL", group = grp2)
+
+grp3 = "Visuals"
+bslColor   = input.color(color.new(color.red, 30), "BSL / Highs Color", group = grp3)
+sslColor   = input.color(color.new(color.green, 30), "SSL / Lows Color", group = grp3)
+sweptStyle = input.string("Dotted", "Line Style After Swept", options=["Dotted", "Dashed", "Deleted", "Solid"], group = grp3)
+
+type LiqLevel
+    float price
+    bool  isBSL
+    line  ln
+    label lbl
+    bool  swept
+
+var LiqLevel[] activeLevels = array.new<LiqLevel>()
+
+f_add_level(float price, int wickTime, bool isBSL, string labelText) =>
+    if not na(price)
+        bool merged = false
+        
+        if array.size(activeLevels) > 0
+            for i = 0 to array.size(activeLevels) - 1
+                LiqLevel lvl = activeLevels.get(i)
+                
+                if lvl.isBSL == isBSL and not lvl.swept and math.abs(lvl.price - price) <= syminfo.mintick
+                    string currentText = label.get_text(lvl.lbl)
+                    
+                    if not str.contains(currentText, labelText)
+                        label.set_text(lvl.lbl, currentText + " / " + labelText)
+                    
+                    merged := true
+                    break
+                    
+        if not merged
+            color clr = isBSL ? bslColor : sslColor
+            line ln = line.new(x1=wickTime, y1=price, x2=time, y2=price, xloc=xloc.bar_time, color=clr, style=line.style_solid)
+            label lbl = label.new(x=time, y=price, text=" " + labelText, xloc=xloc.bar_time, color=color.new(color.black, 100), textcolor=clr, style=label.style_none, size=size.small)
+            activeLevels.push(LiqLevel.new(price, isBSL, ln, lbl, false))
+
+f_get_pivots() =>
+    float ph = ta.pivothigh(high, leftLen, rightLen)
+    float pl = ta.pivotlow(low, leftLen, rightLen)
+    
+    int pht  = not na(ph) ? time[rightLen] : na
+    int plt  = not na(pl) ? time[rightLen] : na
+    
+    var float last_ph = na
+    var float last_pl = na
+    
+    bool is_strong_ph = false
+    bool is_strong_pl = false
+    
+    if not na(ph)
+        // High is Strong if price broke below the last swing low (Bearish BOS)
+        is_strong_ph := not na(last_pl) and ta.lowest(low, rightLen + leftLen) < last_pl
+        last_ph := ph
+        
+    if not na(pl)
+        // Low is Strong if price broke above the last swing high (Bullish BOS)
+        is_strong_pl := not na(last_ph) and ta.highest(high, rightLen + leftLen) > last_ph
+        last_pl := pl
+        
+    [ph, pht, is_strong_ph, pl, plt, is_strong_pl]
+
+f_format_tf(string tf) =>
+    switch tf
+        "1"   => "M1"
+        "3"   => "M3"
+        "5"   => "M5"
+        "15"  => "M15"
+        "30"  => "M30"
+        "60"  => "H1"
+        "120" => "H2"
+        "240" => "H4"
+        "D"   => "D1"
+        "1D"  => "D1"
+        "W"   => "W1"
+        "1W"  => "W1"
+        => tf
+
+f_process_pivots(float ph, int pht, bool isStrongPH, float pl, int plt, bool isStrongPL, string tf) =>
+    string tfStr = f_format_tf(tf)
+    
+    if not na(ph)
+        string phTag = showStrongWeak ? (isStrongPH ? tfStr + " Strong High" : tfStr + " Weak High") : tfStr + " BSL"
+        f_add_level(ph, pht, true, phTag)
+        
+    if not na(pl)
+        string plTag = showStrongWeak ? (isStrongPL ? tfStr + " Strong Low" : tfStr + " Weak Low") : tfStr + " SSL"
+        f_add_level(pl, plt, false, plTag)
+
+var float cur_dh = na
+var float cur_dl = na
+var int cur_dh_t = na
+var int cur_dl_t = na
+
+bool newDay = ta.change(time("D")) != 0
+
+if newDay
+    if showPDHL
+        f_add_level(cur_dh, cur_dh_t, true, "PDH")
+        f_add_level(cur_dl, cur_dl_t, false, "PDL")
+        
+    cur_dh := high
+    cur_dl := low
+    cur_dh_t := time
+    cur_dl_t := time
+else
+    if na(cur_dh) or high > cur_dh
+        cur_dh := high
+        cur_dh_t := time
+    if na(cur_dl) or low < cur_dl
+        cur_dl := low
+        cur_dl_t := time
+
+[ph0, pht0, sph0, pl0, plt0, spl0] = f_get_pivots()
+[ph1, pht1, sph1, pl1, plt1, spl1] = request.security(syminfo.tickerid, tf1, f_get_pivots(), lookahead = barmerge.lookahead_off)
+[ph2, pht2, sph2, pl2, plt2, spl2] = request.security(syminfo.tickerid, tf2, f_get_pivots(), lookahead = barmerge.lookahead_off)
+[ph3, pht3, sph3, pl3, plt3, spl3] = request.security(syminfo.tickerid, tf3, f_get_pivots(), lookahead = barmerge.lookahead_off)
+
+if showTf0
+    f_process_pivots(ph0, pht0, sph0, pl0, plt0, spl0, tf0)
+if showTf1
+    f_process_pivots(ph1, pht1, sph1, pl1, plt1, spl1, tf1)
+if showTf2
+    f_process_pivots(ph2, pht2, sph2, pl2, plt2, spl2, tf2)
+if showTf3
+    f_process_pivots(ph3, pht3, sph3, pl3, plt3, spl3, tf3)
+
+if array.size(activeLevels) > 0
+    for i = array.size(activeLevels) - 1 to 0
+        LiqLevel lvl = activeLevels.get(i)
+        
+        if not lvl.swept
+            bool sweptBSL = lvl.isBSL and high > lvl.price
+            bool sweptSSL = not lvl.isBSL and low < lvl.price
+            
+            if sweptBSL or sweptSSL
+                lvl.swept := true
+                
+                if sweptStyle == "Deleted"
+                    line.delete(lvl.ln)
+                    label.delete(lvl.lbl)
+                    activeLevels.remove(i)
+                else
+                    line.set_x2(lvl.ln, time)
+                    label.set_x(lvl.lbl, time)
+                    
+                    if sweptStyle == "Dotted"
+                        line.set_style(lvl.ln, line.style_dotted)
+                    else if sweptStyle == "Dashed"
+                        line.set_style(lvl.ln, line.style_dashed)
+            else
+                line.set_x2(lvl.ln, time)
+                label.set_x(lvl.lbl, time)
+
+if array.size(activeLevels) > maxLiq
+    LiqLevel oldest = activeLevels.shift()
+    line.delete(oldest.ln)
+    label.delete(oldest.lbl)
